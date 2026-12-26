@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Hit &amp; Ride — V1.7 Coastal Highway</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23104c8a'/%3E%3Cpath d='M8 22L12 10h8l4 12z' fill='%232e6be6'/%3E%3Crect x='6' y='19' width='4' height='7' rx='1' fill='%23111'/%3E%3Crect x='22' y='19' width='4' height='7' rx='1' fill='%23111'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <canvas id="game-canvas" aria-label="Hit and Ride 3D WebGL2 racing canvas"></canvas>
+
+  <!-- Minimal Debug HUD (top-left) -->
+  <div id="debug-hud" role="status" aria-live="off">
+    <div class="hud-top">
+      <span id="hud-fps">-- FPS</span>
+      <span id="hud-mode" data-mode="FWD">FWD</span>
+    </div>
+    <div class="hud-speed-row">
+      <span id="hud-speed">0</span>
+      <span class="hud-unit">KM/H</span>
+      <span id="hud-steer">STEER 0.0°</span>
+    </div>
+    <div class="hud-bash-row">
+      <span id="hud-bash-text" data-ready="1">BASH READY</span>
+      <div class="bash-track"><div id="hud-bash-fill"></div></div>
+    </div>
+    <div class="hud-wheels" aria-label="Wheel ground clearance">
+      <span class="wheel-chip"><i id="d-fl" data-air="0"></i><span id="w-fl">FL 0.0cm</span></span>
+      <span class="wheel-chip"><i id="d-fr" data-air="0"></i><span id="w-fr">FR 0.0cm</span></span>
+      <span class="wheel-chip"><i id="d-rl" data-air="0"></i><span id="w-rl">RL 0.0cm</span></span>
+      <span class="wheel-chip"><i id="d-rr" data-air="0"></i><span id="w-rr">RR 0.0cm</span></span>
+    </div>
+  </div>
+
+  <!-- Compact Utility Controls (top-right) -->
+  <div id="top-actions">
+    <button id="res-toggle" type="button" class="pill-btn" aria-label="Cycle render resolution scale">Res: HIGH</button>
+    <button id="btn-reset" type="button" class="pill-btn" aria-label="Reset car to start">Reset (R)</button>
+    <button id="touch-toggle" type="button" class="pill-btn" aria-pressed="false" aria-label="Toggle on-screen touch controls">Touch</button>
+  </div>
+
+  <!-- Desktop Key Hint -->
+  <div id="key-hint" aria-hidden="true">WASD / Arrows: Drive &middot; Q / E: Side-Bash &middot; R: Reset</div>
+
+  <!-- Mobile Multi-Touch Controls -->
+  <div id="touch-controls" hidden aria-label="Mobile driving controls">
+    <div class="touch-cluster touch-left">
+      <button type="button" class="tbtn tbtn-bash" data-action="bashLeft" aria-label="Side bash left">BASH ◀</button>
+      <div class="steer-pair">
+        <button type="button" class="tbtn tbtn-steer" data-action="left" aria-label="Steer left">◀</button>
+        <button type="button" class="tbtn tbtn-steer" data-action="right" aria-label="Steer right">▶</button>
+      </div>
+    </div>
+    <div class="touch-cluster touch-right">
+      <button type="button" class="tbtn tbtn-bash" data-action="bashRight" aria-label="Side bash right">▶ BASH</button>
+      <div class="pedal-pair">
+        <button type="button" class="tbtn tbtn-brake" data-action="brake" aria-label="Brake or reverse">BRK</button>
+        <button type="button" class="tbtn tbtn-gas" data-action="throttle" aria-label="Accelerate">GAS</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="error-box" hidden role="alert"></div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
