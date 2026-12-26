@@ -44,7 +44,7 @@ void main() {
 `;
 
 export const SKY_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 vNdc;
 uniform mat4 uInvViewProj;
 uniform sampler2D uCloudTex;
@@ -355,7 +355,7 @@ void main() {
 `;
 
 export const FOAM_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec3 vWorldPos;
 in vec2 vUv;
 uniform sampler2D uWaveTex;
@@ -542,7 +542,7 @@ void main() {
 `;
 
 export const PROP_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec3 vWorldPos;
 in vec3 vNormal;
 in vec2 vUv;
@@ -643,7 +643,7 @@ void main() {
 `;
 
 export const FOLIAGE_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 in vec3 vWorldPos;
 in float vTint;
@@ -699,7 +699,7 @@ void main() {
 `;
 
 export const CAR_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec3 vWorldPos;
 in vec3 vNormal;
 in vec3 vLocalPos;
@@ -832,7 +832,7 @@ void main() {
 `;
 
 export const SPARK_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in float vLife;
 in vec2 vUv;
 out vec4 outColor;
