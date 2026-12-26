@@ -9,8 +9,8 @@ import { DebugHud } from './hud.js';
 
 const FIXED_DT = 1 / 60;
 const MAX_STEPS = 5;
-/** @type {Array<'HIGH' | 'MED' | 'LOW'>} */
-const RES_MODES = ['HIGH', 'MED', 'LOW'];
+/** @type {Array<'LOW' | 'MED' | 'HIGH' | 'ULTRA'>} */
+const RES_MODES = ['LOW', 'MED', 'HIGH', 'ULTRA'];
 
 function boot() {
   const canvas = /** @type {HTMLCanvasElement | null} */ (document.getElementById('game-canvas'));
@@ -60,8 +60,11 @@ function boot() {
     return;
   }
 
-  // Smart DPR default: crisp 1.0x-1.25x target on mobile, capped 1.5x on desktop
-  let resIdx = isTouchLike ? 1 : 0; // mobile defaults to MED (1.0x crisp & fast), desktop HIGH (<=1.5x)
+  // Quality tiers: LOW (0.75x) / MED (0.85x, mobile default) / HIGH (1.00x, desktop default) / ULTRA (1.25x + shadow map)
+  const qParam = new URLSearchParams(window.location.search).get('quality')?.toUpperCase();
+  let resIdx = qParam && RES_MODES.includes(/** @type {any} */ (qParam))
+    ? RES_MODES.indexOf(/** @type {any} */ (qParam))
+    : (isTouchLike ? 1 : 2);
   renderer.setResolutionMode(RES_MODES[resIdx]);
   if (resToggle) {
     resToggle.textContent = `Res: ${RES_MODES[resIdx]}`;

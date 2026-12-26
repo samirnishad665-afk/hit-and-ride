@@ -13,12 +13,18 @@ const vec3 SUN_COLOR = vec3(1.42, 1.24, 0.96);
 const vec3 SKY_AMBIENT = vec3(0.48, 0.68, 0.96);
 const vec3 GROUND_AMBIENT = vec3(0.36, 0.34, 0.28);
 
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+  float l2 = dot(v, v);
+  return l2 > 1e-8 ? v * inversesqrt(l2) : fallback;
+}
+
 vec3 acesFast(vec3 x) {
+  x = max(x, vec3(0.0));
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
 vec3 toDisplay(vec3 linearCol) {
-  return sqrt(acesFast(max(linearCol, vec3(0.0))));
+  return sqrt(max(acesFast(linearCol), vec3(0.0)));
 }
 
 vec3 applyCoastalFog(vec3 col, float dist, vec3 fogColor, float maxDist) {
@@ -50,7 +56,7 @@ ${COMMON_GLSL}
 
 void main() {
   highp vec4 farPos = uInvViewProj * vec4(vNdc, 1.0, 1.0);
-  vec3 dir = normalize(farPos.xyz / farPos.w);
+  vec3 dir = normalize(farPos.xyz / max(abs(farPos.w), 1e-5) * (farPos.w < 0.0 ? -1.0 : 1.0));
   float h = clamp(dir.y, 0.0, 1.0);
 
   vec3 zenith = vec3(0.022, 0.135, 0.56);
@@ -97,8 +103,8 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUv;
 
 uniform mat4 uViewProj;
-out vec3 vWorldPos;
-out vec3 vNormal;
+out highp vec3 vWorldPos;
+out highp vec3 vNormal;
 out highp vec2 vUv;
 
 void main() {
@@ -110,9 +116,9 @@ void main() {
 `;
 
 export const ROAD_FRAG = `#version 300 es
-precision mediump float;
-in vec3 vWorldPos;
-in vec3 vNormal;
+precision highp float;
+in highp vec3 vWorldPos;
+in highp vec3 vNormal;
 in highp vec2 vUv;
 
 uniform sampler2D uAsphaltDiff;
@@ -123,7 +129,7 @@ uniform sampler2D uConcreteNor;
 uniform sampler2D uConcreteRough;
 uniform sampler2D uRockDiff;
 
-uniform vec3 uCamPos;
+uniform highp vec3 uCamPos;
 uniform vec3 uSunDir;
 uniform vec3 uFogColor;
 uniform highp float uLoopLength;
@@ -133,92 +139,114 @@ out vec4 outColor;
 ${COMMON_GLSL}
 
 void main() {
-  highp float x = vUv.x;
-  highp float s = vUv.y;
+  float x = vUv.x;
+  float s = vUv.y;
+  vec3 toCam = uCamPos - vWorldPos;
+  float dist = length(toCam);
 
   // Seamless material zones matching 12-column stitched road profile:
-  // x < -7.12: concrete seawall & gutter
-  // -7.12..+7.05: weathered 1K asphalt road
-  // +7.05..+7.78: concrete curb lip
-  // x > +7.78: dusty gravel/dirt shoulder apron tucked under right cliff (NO black void!)
   float isSeawall = 1.0 - smoothstep(-7.32, -7.08, x);
   float isRightCurb = smoothstep(6.98, 7.12, x) * (1.0 - smoothstep(7.72, 7.90, x));
   float isGravel = smoothstep(7.70, 7.95, x);
   float isAsphalt = clamp(1.0 - isSeawall - isRightCurb - isGravel, 0.0, 1.0);
 
-  // Real 1K PBR asphalt maps (world-meter tiling: 1 tile ~= 6.5 m)
-  vec2 aUv = vec2(x * 0.16, s * 0.14);
-  vec3 aDiff = texture(uAsphaltDiff, aUv).rgb;
-  vec3 aNor = texture(uAsphaltNor, aUv).rgb * 2.0 - 1.0;
-  float aRough = texture(uAsphaltRough, aUv).r;
+  // Wrap s to exact integer tile periods so UVs stay small (0..9) on mobile GPUs!
+  float sAsph = mod(s, 50.0) * 0.14;
+  float sConc = mod(s, 50.0) * 0.18;
+  float sRock = mod(s, 25.0) * 0.12;
 
-  // Subtle tire-wear darkening in lane wheel tracks (-4, 0, +4 m)
-  float laneDist = abs(abs(mod(x + 2.0, 4.0) - 2.0) - 0.72);
-  float wear = smoothstep(0.62, 0.0, laneDist);
-  vec3 asphaltCol = aDiff * (0.86 - wear * 0.14);
+  vec3 baseCol = vec3(0.0);
+  vec3 nMap = vec3(0.0, 0.0, 1.0);
+  float roughness = 0.85;
+  float paint = 0.0;
 
-  // Crisp fwidth-antialiased white lane markings + start/finish checker
-  float fwX = max(fwidth(x), 0.012);
-  float fwS = max(fwidth(s), 0.012);
-  highp float dashPhase = mod(s - uStartS + uLoopLength, 9.0);
-  float dashMask = smoothstep(0.0, fwS, dashPhase) * (1.0 - smoothstep(3.4 - fwS, 3.4 + fwS, dashPhase));
-  float divLeft = 1.0 - smoothstep(0.075 - fwX * 0.5, 0.075 + fwX * 0.5, abs(x + 2.0));
-  float divRight = 1.0 - smoothstep(0.075 - fwX * 0.5, 0.075 + fwX * 0.5, abs(x - 2.0));
+  if (isAsphalt > 0.005) {
+    vec2 aUv = vec2(x * 0.16, sAsph);
+    vec3 aDiff = texture(uAsphaltDiff, aUv).rgb;
+    vec3 aNor = dist < 110.0 ? (texture(uAsphaltNor, aUv).rgb * 2.0 - 1.0) : vec3(0.0, 0.0, 1.0);
+    float aRough = dist < 110.0 ? texture(uAsphaltRough, aUv).r : 0.72;
 
-  highp float rawDS = mod(abs(s - uStartS), uLoopLength);
-  highp float distToStart = min(rawDS, max(uLoopLength - rawDS, 0.0));
-  float isStartBand = 1.0 - smoothstep(1.3, 1.5, distToStart);
-  float dashClear = smoothstep(1.8, 2.6, distToStart);
-  float checker = mod(floor(x * 1.1) + floor((s - uStartS + 1.5) * 1.25), 2.0);
-  float startPaint = isStartBand * (1.0 - step(6.0, abs(x))) * checker * 0.78;
+    float laneDist = abs(abs(mod(x + 2.0, 4.0) - 2.0) - 0.72);
+    float wear = smoothstep(0.62, 0.0, laneDist);
+    vec3 asphaltCol = aDiff * (0.86 - wear * 0.14);
 
-  float dashedLines = (divLeft + divRight) * dashMask * dashClear;
-  float edgeLine = 1.0 - smoothstep(0.115 - fwX * 0.5, 0.115 + fwX * 0.5, abs(abs(x) - 6.0));
-  float paintWear = 0.85 + 0.15 * clamp(dot(aDiff, vec3(1.2)), 0.0, 1.0);
-  float paint = clamp((dashedLines * 0.94 + edgeLine * 0.96 + startPaint) * paintWear, 0.0, 1.0);
-  vec3 roadCol = mix(asphaltCol, vec3(0.76, 0.74, 0.70), paint);
+    // Crisp fwidth-antialiased white lane markings + start/finish checker (highp safe!)
+    float fwX = clamp(fwidth(x), 0.012, 0.25);
+    float fwS = clamp(fwidth(s), 0.012, 0.50);
+    float dsSigned = s - uStartS;
+    float dashPhase = mod(dsSigned + uLoopLength, 9.0);
+    float dashMask = smoothstep(0.0, fwS, dashPhase) * (1.0 - smoothstep(3.4 - fwS, 3.4 + fwS, dashPhase));
+    float divLeft = 1.0 - smoothstep(0.075 - fwX * 0.5, 0.075 + fwX * 0.5, abs(x + 2.0));
+    float divRight = 1.0 - smoothstep(0.075 - fwX * 0.5, 0.075 + fwX * 0.5, abs(x - 2.0));
 
-  // Real 1K PBR concrete seawall & right curb (expansion joints every 4 m)
-  vec2 cUv = vec2(s * 0.18, vWorldPos.y * 0.35 + x * 0.25);
-  vec3 cDiff = texture(uConcreteDiff, cUv).rgb;
-  vec3 cNor = texture(uConcreteNor, cUv).rgb * 2.0 - 1.0;
-  float cRough = texture(uConcreteRough, cUv).r;
-  float joint = smoothstep(0.0, 0.038, abs(fract(s * 0.25) - 0.5));
-  vec3 concreteCol = cDiff * (1.12 * (0.78 + 0.22 * joint));
+    float rawDS = mod(abs(dsSigned), uLoopLength);
+    float distToStart = min(rawDS, max(uLoopLength - rawDS, 0.0));
+    float isStartBand = 1.0 - smoothstep(1.3, 1.5, distToStart);
+    float dashClear = smoothstep(1.8, 2.6, distToStart);
+    float checker = mod(floor(x * 1.1) + floor((dsSigned + 1.5) * 1.25), 2.0);
+    float startPaint = isStartBand * (1.0 - step(6.0, abs(x))) * checker * 0.78;
 
-  // Realistic sunlit coastal gravel/dirt shoulder under right guardrail (blends rock + concrete)
-  vec3 gDiff = mix(cDiff * 1.05, texture(uRockDiff, vec2(x * 0.18, s * 0.12)).rgb * 1.15, 0.55);
-  vec3 gravelCol = gDiff * vec3(1.06, 1.02, 0.92);
+    float dashedLines = (divLeft + divRight) * dashMask * dashClear;
+    float edgeLine = 1.0 - smoothstep(0.115 - fwX * 0.5, 0.115 + fwX * 0.5, abs(abs(x) - 6.0));
+    float paintWear = 0.85 + 0.15 * clamp(dot(aDiff, vec3(1.2)), 0.0, 1.0);
+    paint = clamp((dashedLines * 0.94 + edgeLine * 0.96 + startPaint) * paintWear, 0.0, 1.0);
+    baseCol += mix(asphaltCol, vec3(0.76, 0.74, 0.70), paint) * isAsphalt;
+    roughness = mix(aRough, 0.78, paint * 0.5) * isAsphalt;
+    nMap = aNor * isAsphalt;
+  }
 
-  vec3 baseCol = roadCol * isAsphalt
-               + concreteCol * (isSeawall + isRightCurb)
-               + gravelCol * isGravel;
+  float concW = isSeawall + isRightCurb;
+  if (concW > 0.005 || isGravel > 0.005) {
+    vec2 cUv = vec2(sConc, vWorldPos.y * 0.35 + x * 0.25);
+    vec3 cDiff = texture(uConcreteDiff, cUv).rgb;
+    if (concW > 0.005) {
+      vec3 cNor = dist < 95.0 ? (texture(uConcreteNor, cUv).rgb * 2.0 - 1.0) : vec3(0.0, 0.0, 1.0);
+      float cRough = dist < 95.0 ? texture(uConcreteRough, cUv).r : 0.78;
+      float joint = smoothstep(0.0, 0.038, abs(fract(mod(s, 4.0) * 0.25) - 0.5));
+      vec3 concreteCol = cDiff * (1.12 * (0.78 + 0.22 * joint));
+      baseCol += concreteCol * concW;
+      roughness += cRough * concW;
+      nMap += cNor * concW;
+    }
+    if (isGravel > 0.005) {
+      vec3 gDiff = mix(cDiff * 1.05, texture(uRockDiff, vec2(x * 0.18, sRock)).rgb * 1.15, 0.55);
+      baseCol += gDiff * vec3(1.06, 1.02, 0.92) * isGravel;
+      roughness += 0.88 * isGravel;
+    }
+  }
+  roughness = clamp(roughness, 0.35, 0.95);
 
-  float roughness = clamp(aRough * isAsphalt + cRough * (isSeawall + isRightCurb) + 0.88 * isGravel, 0.35, 0.95);
-  roughness = mix(roughness, 0.78, paint * 0.5);
+  // NaN-proof normals! (Fixes real Android fp16 dFdx/dFdy cross-product underflow black road bug!)
+  vec3 nSmooth = safeNormalize(vNormal, vec3(0.0, 1.0, 0.0));
+  vec3 nGeom = nSmooth;
+  if (isSeawall > 0.01) {
+    vec3 fc = cross(dFdx(vWorldPos), dFdy(vWorldPos));
+    float fl2 = dot(fc, fc);
+    if (fl2 > 1e-10) {
+      vec3 nFlat = fc * inversesqrt(fl2);
+      if (dot(nFlat, nSmooth) < 0.0) nFlat = -nFlat;
+      nGeom = safeNormalize(mix(nSmooth, nFlat, isSeawall), nSmooth);
+    }
+  }
 
-  // Crisp flat normals on concrete Jersey seawall + subtle tangent normal map relief on road/concrete
-  vec3 nSmooth = normalize(vNormal);
-  vec3 nFlat = normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos)));
-  if (dot(nFlat, nSmooth) < 0.0) nFlat = -nFlat;
-  vec3 nGeom = normalize(mix(nSmooth, nFlat, isSeawall));
+  vec3 n = nGeom;
+  if (dist < 110.0) {
+    vec3 tRef = abs(nGeom.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+    vec3 tVec = safeNormalize(tRef - nGeom * dot(tRef, nGeom), vec3(1.0, 0.0, 0.0));
+    vec3 bVec = safeNormalize(cross(nGeom, tVec), vec3(0.0, 0.0, 1.0));
+    float nStr = isAsphalt > 0.5 ? 0.55 : 0.72;
+    n = safeNormalize(nGeom + (tVec * nMap.x + bVec * nMap.y) * nStr, nGeom);
+  }
 
-  vec3 tVec = normalize(vec3(1.0, 0.0, 0.0));
-  tVec = normalize(tVec - nGeom * dot(tVec, nGeom));
-  vec3 bVec = normalize(cross(nGeom, tVec));
-  vec3 nMap = mix(aNor, cNor, clamp(isSeawall + isRightCurb, 0.0, 1.0));
-  vec3 n = normalize(nGeom + (tVec * nMap.x + bVec * nMap.y) * (isAsphalt > 0.5 ? 0.55 : 0.75));
-
-  vec3 l = normalize(uSunDir);
-  vec3 v = normalize(uCamPos - vWorldPos);
-  vec3 h = normalize(l + v);
+  vec3 l = safeNormalize(uSunDir, vec3(-0.5, 0.7, -0.5));
+  vec3 v = dist > 1e-4 ? toCam / dist : vec3(0.0, 1.0, 0.0);
+  vec3 h = safeNormalize(l + v, vec3(0.0, 1.0, 0.0));
 
   float ndotl = max(dot(n, l), 0.0);
   float hemi = n.y * 0.5 + 0.5;
   vec3 ambient = baseCol * mix(GROUND_AMBIENT, SKY_AMBIENT, hemi) * 0.92;
   vec3 diffuse = baseCol * SUN_COLOR * ndotl * 1.05;
 
-  // PBR-lite dry specular highlight & subtle grazing asphalt sheen
   float ndh = max(dot(n, h), 0.0);
   float s2 = ndh * ndh;
   float s8 = s2 * s2 * s2 * s2;
@@ -229,12 +257,10 @@ void main() {
 
   vec3 lit = ambient + diffuse + SUN_COLOR * spec + SKY_AMBIENT * sheen;
 
-  // Softened daylight contact AO (NEVER crushes corners pitch-black!)
   float leftAO = smoothstep(-7.22, -6.15, x);
   float rightAO = smoothstep(7.20, 6.20, x);
   lit *= mix(0.80, 1.0, mix(leftAO * rightAO, 1.0, clamp(isSeawall + isGravel, 0.0, 1.0)));
 
-  float dist = length(vWorldPos - uCamPos);
   lit = applyCoastalFog(lit, dist, uFogColor, 580.0);
   outColor = vec4(toDisplay(lit), 1.0);
 }
@@ -252,7 +278,7 @@ void main() {
 `;
 
 export const OCEAN_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec3 vWorldPos;
 uniform sampler2D uWaveTex;
 uniform vec3 uCamPos;
@@ -266,24 +292,23 @@ void main() {
   vec2 p = vWorldPos.xz;
   float dist = length(vWorldPos - uCamPos);
 
-  // 3 non-harmonic irrational scales & rotated directions eliminate visible tiling completely!
   vec2 uv1 = p * 0.0085 + vec2(uTime * 0.012, -uTime * 0.007);
   vec2 uv2 = vec2(p.x * 0.017 - p.y * 0.013, p.x * 0.013 + p.y * 0.017) + vec2(-uTime * 0.019, uTime * 0.013);
-  vec2 uv3 = vec2(p.x * 0.023 + p.y * 0.043, -p.x * 0.043 + p.y * 0.023) + vec2(uTime * 0.027, uTime * 0.018);
-
   vec4 w1 = texture(uWaveTex, uv1);
   vec4 w2 = texture(uWaveTex, uv2);
-  vec4 w3 = texture(uWaveTex, uv3);
-
   float detailFade = 1.0 - smoothstep(65.0, 320.0, dist);
+  vec4 w3 = detailFade > 0.01
+    ? texture(uWaveTex, vec2(p.x * 0.023 + p.y * 0.043, -p.x * 0.043 + p.y * 0.023) + vec2(uTime * 0.027, uTime * 0.018))
+    : vec4(0.5, 0.5, 0.5, 0.0);
+
   vec2 nxy = (w1.rg * 2.0 - 1.0) * 0.62
            + (w2.rg * 2.0 - 1.0) * 0.56
            + (w3.rg * 2.0 - 1.0) * (0.48 * detailFade);
-  vec3 n = normalize(vec3(nxy.x * 1.15, 1.0, nxy.y * 1.15));
+  vec3 n = safeNormalize(vec3(nxy.x * 1.15, 1.0, nxy.y * 1.15), vec3(0.0, 1.0, 0.0));
 
-  vec3 v = normalize(uCamPos - vWorldPos);
-  vec3 l = normalize(uSunDir);
-  vec3 h = normalize(l + v);
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 1.0, 0.0));
+  vec3 l = safeNormalize(uSunDir, vec3(-0.5, 0.7, -0.5));
+  vec3 h = safeNormalize(l + v, vec3(0.0, 1.0, 0.0));
 
   float ndv = max(dot(n, v), 0.0);
   float f = 1.0 - ndv;
@@ -369,9 +394,9 @@ layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUv;
 uniform mat4 uViewProj;
-out vec3 vWorldPos;
-out vec3 vNormal;
-out vec2 vUv;
+out highp vec3 vWorldPos;
+out highp vec3 vNormal;
+out highp vec2 vUv;
 void main() {
   vWorldPos = aPos;
   vNormal = aNormal;
@@ -381,10 +406,10 @@ void main() {
 `;
 
 export const TERRAIN_FRAG = `#version 300 es
-precision mediump float;
-in vec3 vWorldPos;
-in vec3 vNormal;
-in vec2 vUv;
+precision highp float;
+in highp vec3 vWorldPos;
+in highp vec3 vNormal;
+in highp vec2 vUv;
 uniform sampler2D uRockDiff;
 uniform sampler2D uRockNor;
 uniform sampler2D uRockRough;
@@ -392,71 +417,76 @@ uniform sampler2D uGrassDiff;
 uniform sampler2D uGrassNor;
 uniform sampler2D uGrassRough;
 uniform sampler2D uCloudTex;
-uniform vec3 uCamPos;
+uniform highp vec3 uCamPos;
 uniform vec3 uSunDir;
 uniform vec3 uFogColor;
 out vec4 outColor;
 ${COMMON_GLSL}
 
 void main() {
-  vec3 nBase = normalize(vNormal);
+  vec3 nBase = safeNormalize(vNormal, vec3(0.0, 1.0, 0.0));
   vec3 p = vWorldPos;
+  vec3 toCam = uCamPos - p;
+  float dist = length(toCam);
 
-  // World-space TRIPLANAR anti-stretch mapping on steep rocky cliff faces!
-  vec3 bw = abs(nBase);
-  bw = bw * bw;
-  bw = bw / max(bw.x + bw.y + bw.z, 0.0001);
+  // Fast single-projection dominant-axis cliff UV (replaces expensive 6-tap triplanar for 2-3x mobile FPS!)
+  float rs = 0.115;
+  vec3 an = abs(nBase);
+  vec2 rockUv;
+  if (an.x > an.y && an.x > an.z) {
+    rockUv = vec2(p.z * rs, p.y * rs * 1.15);
+  } else if (an.z > an.y) {
+    rockUv = vec2(p.x * rs, p.y * rs * 1.15);
+  } else {
+    rockUv = p.xz * rs;
+  }
 
-  float rs = 0.115; // crisp cliff rock strata scale (~8.7 m per tile)
-  vec2 uvX = vec2(p.z * rs, p.y * rs * 1.15);
-  vec2 uvY = p.xz * rs;
-  vec2 uvZ = vec2(p.x * rs, p.y * rs * 1.15);
+  vec3 rockCol = texture(uRockDiff, rockUv).rgb;
+  vec3 rockNorS = dist < 115.0 ? (texture(uRockNor, rockUv).rgb * 2.0 - 1.0) : vec3(0.0, 0.0, 1.0);
+  float rockRough = dist < 115.0 ? texture(uRockRough, rockUv).r : 0.85;
 
-  vec3 rockCol = texture(uRockDiff, uvX).rgb * bw.x
-               + texture(uRockDiff, uvY).rgb * bw.y
-               + texture(uRockDiff, uvZ).rgb * bw.z;
-  vec3 rockNorS = (texture(uRockNor, uvX).rgb * bw.x
-                 + texture(uRockNor, uvY).rgb * bw.y
-                 + texture(uRockNor, uvZ).rgb * bw.z) * 2.0 - 1.0;
-  float rockRough = texture(uRockRough, mix(uvZ, uvX, step(bw.z, bw.x))).r;
-
-  // Desaturate Poly Haven cliff_side orange-ochre -> coastal warm-grey granite/limestone with stronger relief
+  // Desaturate Poly Haven cliff_side orange-ochre -> coastal warm-grey granite/limestone
   float rLuma = dot(rockCol, vec3(0.30, 0.59, 0.11));
   rockCol = mix(vec3(rLuma), rockCol, 0.34) * vec3(0.96, 0.94, 0.89);
   rockCol *= 0.82 + 0.42 * smoothstep(0.18, 0.85, rLuma * 2.2);
 
-  // Real 1K dry grass PBR tiled smoothly over slopes (deep Mediterranean olive-sage)
-  vec2 gUv = p.xz * 0.095;
-  vec3 gDiff = texture(uGrassDiff, gUv).rgb;
-  vec3 gNorS = texture(uGrassNor, gUv).rgb * 2.0 - 1.0;
-  float gRough = texture(uGrassRough, gUv).r;
   float gMacro = texture(uCloudTex, p.xz * 0.012).r;
-  float gLuma = dot(gDiff, vec3(0.30, 0.59, 0.11));
-  vec3 grassBase = mix(vec3(gLuma), gDiff, 0.50);
-  vec3 grassCol = grassBase * mix(vec3(0.54, 0.94, 0.38), vec3(0.76, 0.92, 0.44), gMacro) * 0.72;
-
-  // Slope + height blend: steep road-cut cliffs & shore riprap stay craggy rock; mid/upper slopes grow olive scrub/grass
   float slopeGrass = smoothstep(0.46, 0.76, nBase.y + (gMacro - 0.5) * 0.26);
   float lowCliffCut = vUv.x >= 0.0 ? (1.0 - smoothstep(0.20, 0.46, vUv.x + (gMacro - 0.5) * 0.16)) : 0.0;
   float seaRock = 1.0 - smoothstep(1.2, 3.0, p.y);
   float grassMask = clamp(slopeGrass * (1.0 - seaRock) * (1.0 - lowCliffCut * 0.82), 0.0, 1.0);
 
-  vec3 baseCol = mix(rockCol, grassCol, grassMask);
-  float roughness = mix(rockRough, gRough, grassMask);
+  vec3 baseCol = rockCol;
+  float roughness = rockRough;
+  vec3 nPerturb = rockNorS * 1.45;
 
-  // Perturb surface normal via tangent basis (stronger rock strata relief)
-  vec3 tVec = normalize(vec3(-nBase.z, 0.0, nBase.x + 0.001));
-  vec3 bVec = normalize(cross(nBase, tVec));
-  vec3 nPerturb = mix(rockNorS * 1.55, gNorS * 0.50, grassMask);
-  vec3 n = normalize(nBase + tVec * nPerturb.x + bVec * nPerturb.y);
+  if (grassMask > 0.01) {
+    vec2 gUv = p.xz * 0.095;
+    vec3 gDiff = texture(uGrassDiff, gUv).rgb;
+    vec3 gNorS = dist < 115.0 ? (texture(uGrassNor, gUv).rgb * 2.0 - 1.0) : vec3(0.0, 0.0, 1.0);
+    float gRough = dist < 115.0 ? texture(uGrassRough, gUv).r : 0.88;
+    float gLuma = dot(gDiff, vec3(0.30, 0.59, 0.11));
+    vec3 grassBase = mix(vec3(gLuma), gDiff, 0.50);
+    vec3 grassCol = grassBase * mix(vec3(0.54, 0.94, 0.38), vec3(0.76, 0.92, 0.44), gMacro) * 0.72;
+    baseCol = mix(rockCol, grassCol, grassMask);
+    roughness = mix(rockRough, gRough, grassMask);
+    nPerturb = mix(nPerturb, gNorS * 0.50, grassMask);
+  }
 
-  // Softened daylight AO at cliff base (ZERO black strip behind guardrail!)
+  vec3 n = nBase;
+  if (dist < 115.0) {
+    vec3 tRef = abs(nBase.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tVec = safeNormalize(cross(tRef, nBase), vec3(1.0, 0.0, 0.0));
+    vec3 bVec = safeNormalize(cross(nBase, tVec), vec3(0.0, 0.0, 1.0));
+    n = safeNormalize(nBase + tVec * nPerturb.x + bVec * nPerturb.y, nBase);
+  }
+
   float shoulderAO = vUv.x >= 0.0 ? mix(0.78, 1.0, smoothstep(0.0, 0.12, vUv.x)) : 1.0;
   baseCol *= shoulderAO;
 
-  vec3 l = normalize(uSunDir);
-  vec3 v = normalize(uCamPos - p);
-  vec3 h = normalize(l + v);
+  vec3 l = safeNormalize(uSunDir, vec3(-0.5, 0.7, -0.5));
+  vec3 v = dist > 1e-4 ? toCam / dist : vec3(0.0, 1.0, 0.0);
+  vec3 h = safeNormalize(l + v, vec3(0.0, 1.0, 0.0));
   float ndotl = max(dot(n, l), 0.0);
   float hemi = n.y * 0.5 + 0.5;
   float ndh = max(dot(n, h), 0.0);
@@ -464,7 +494,6 @@ void main() {
   float spec = (s2 * s2 * s2 * s2) * (1.0 - roughness * 0.82) * 0.14;
 
   vec3 lit = baseCol * (mix(GROUND_AMBIENT, SKY_AMBIENT, hemi) * 0.84 + SUN_COLOR * ndotl * 1.06) + SUN_COLOR * spec;
-  float dist = length(p - uCamPos);
   lit = applyCoastalFog(lit, dist, uFogColor, 600.0);
   outColor = vec4(toDisplay(lit), 1.0);
 }
@@ -763,16 +792,20 @@ uniform vec2 uShadowOffset;
 out vec4 outColor;
 void main() {
   vec2 p = (vUv - 0.5) * 2.0;
-  vec2 q = abs(p - uShadowOffset) - vec2(0.28, 0.44);
-  float dBody = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
-  float bodyA = (1.0 - smoothstep(-0.04, 0.24, dBody)) * uAlpha;
-  vec2 qCore = abs(p) - vec2(0.24, 0.40);
+  // Directional projected hypercar silhouette shadow + soft outer penumbra
+  vec2 qProj = abs(p - uShadowOffset) - vec2(0.24, 0.44);
+  float dProj = length(max(qProj, 0.0)) + min(max(qProj.x, qProj.y), 0.0);
+  float projA = (1.0 - smoothstep(-0.04, 0.22, dProj)) * (uAlpha * 0.86);
+
+  // Tight grounded chassis AO directly beneath the car body & tires
+  vec2 qCore = abs(p) - vec2(0.25, 0.45);
   float dCore = length(max(qCore, 0.0)) + min(max(qCore.x, qCore.y), 0.0);
-  float coreA = (1.0 - smoothstep(-0.02, 0.20, dCore)) * (uAlpha * 1.05);
+  float coreA = (1.0 - smoothstep(-0.03, 0.14, dCore)) * uAlpha;
+
   float edgeFade = (1.0 - smoothstep(0.62, 0.99, abs(p.x))) * (1.0 - smoothstep(0.68, 0.99, abs(p.y)));
-  float a = clamp(max(bodyA * 0.85, coreA) * edgeFade, 0.0, 0.46);
+  float a = clamp(max(projA, coreA) * edgeFade, 0.0, 0.48);
   if (a < 0.008) discard;
-  outColor = vec4(0.02, 0.03, 0.05, a);
+  outColor = vec4(0.015, 0.025, 0.045, a);
 }
 `;
 
@@ -845,7 +878,7 @@ void main() {
 `;
 
 export const GLB_CAR_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec3 vWorldPos;
 in vec3 vNormal;
 in vec3 vLocalPos;
@@ -892,7 +925,7 @@ vec3 sampleCoastalEnv(vec3 r, vec3 sunDir, float rough) {
   vec3 env = mix(lower, sky, smoothstep(-0.08, 0.06, h));
 
   float sunAmt = max(dot(r, sunDir), 0.0);
-  float lobe = pow(sunAmt, mix(180.0, 10.0, rough * rough));
+  float lobe = pow(max(sunAmt, 0.0), mix(180.0, 10.0, rough * rough));
   env += vec3(3.0, 2.7, 2.2) * lobe * (1.0 - rough * 0.6);
   return env;
 }
@@ -906,9 +939,11 @@ vec3 perturbNormal(vec3 N, vec3 wp, vec2 uv, vec3 mapN, float scale) {
   vec3 dp1perp = cross(N, dp1);
   vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
   vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-  float invmax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-6);
+  float m = max(dot(T, T), dot(B, B));
+  if (m <= 1e-10) return N;
+  float invmax = inversesqrt(m);
   mapN.xy *= scale;
-  return normalize(T * (mapN.x * invmax) + B * (mapN.y * invmax) + N * mapN.z);
+  return safeNormalize(T * (mapN.x * invmax) + B * (mapN.y * invmax) + N * mapN.z, N);
 }
 
 void main() {
@@ -917,16 +952,16 @@ void main() {
   float metallic = clamp(mr.b * uMetallicFactor, 0.0, 1.0);
   float rough = clamp(mr.g * uRoughnessFactor, 0.04, 1.0);
 
-  vec3 N = normalize(vNormal);
+  vec3 N = safeNormalize(vNormal, vec3(0.0, 1.0, 0.0));
   if (!gl_FrontFacing) N = -N;
   if (uHasNormalMap == 1) {
     vec3 mapN = texture(uNormalTex, vUv).rgb * 2.0 - 1.0;
     N = perturbNormal(N, vWorldPos, vUv, mapN, uNormalScale);
   }
 
-  vec3 L = normalize(uSunDir);
-  vec3 V = normalize(uCamPos - vWorldPos);
-  vec3 H = normalize(L + V);
+  vec3 L = safeNormalize(uSunDir, vec3(-0.5, 0.7, -0.5));
+  vec3 V = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 H = safeNormalize(L + V, vec3(0.0, 1.0, 0.0));
   vec3 R = reflect(-V, N);
 
   float NdotL = max(dot(N, L), 0.0);

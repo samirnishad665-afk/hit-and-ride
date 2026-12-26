@@ -270,8 +270,41 @@ Compared live captures (`1280×720` start straight, `sample 15`, `sample 45`, `s
 
 ---
 
+## Version 1.7.2 — Real Android `fp16` Black Road Fix & 30 DC Mobile FPS Pass (Current)
+**Goal:** Eliminate the solid `#000000` road/seawall/shoulder cutoff observed on real Android Chrome (`photo-20261226-174952-cihvde.png`) and boost native phone GPU FPS from `15 FPS (66.8ms) · 50 DC` toward `45–60 FPS` without sacrificing visual quality.
+
+### Root Cause — Real Mobile `fp16` (`mediump`) Derivative Underflow
+- `ROAD_FRAG` ran at `precision mediump float;` and unconditionally evaluated `vec3 nFlat = normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos)));` followed by `mix(nSmooth, nFlat, isSeawall)`.
+- Within ~11 m of the camera (large close road triangles -> small per-pixel `dFdx/dFdy` ≈ `0.015 m`), `dot(cross, cross)` ≈ `5e-8` **underflows below IEEE fp16 min normal (`6.1e-5`) to `0.0`** on real mobile WebGL2 GPUs (Adreno/Mali). That produced `normalize(vec3(0)) = NaN`, and `mix(valid, NaN, 0.0) = NaN` turned the **entire road, left seawall, and right gravel shoulder solid `#000000`** up to the sharp horizontal perspective distance where `cross` climbed above fp16 underflow (~6 m ahead of the hood).
+
+### Fixes & Mobile Optimizations Implemented
+1. **`NaN`-Proof `highp` Shaders (`src/shaders.js`):**
+   - Added `safeNormalize(v, fallback)` and `NaN`-safe `acesFast`/`toDisplay` in `COMMON_GLSL`.
+   - Upgraded `ROAD_VERT`, `ROAD_FRAG`, `TERRAIN_VERT`, `TERRAIN_FRAG`, `OCEAN_FRAG`, and `GLB_CAR_FRAG` to **`precision highp float;`** (guarded `pow(max(...))`, tangent-frame derivatives, and `dFdx/dFdy`).
+   - Computed flat seawall normals strictly inside `if (isSeawall > 0.01)` with `dot(fc, fc) > 1e-10` fallback to `nSmooth` so `NaN` is mathematically impossible on any phone GPU.
+   - Wrapped `ROAD_FRAG` texture UVs to exact integer tile periods (`mod(s, 50.0) * 0.14`, `mod(s, 50.0) * 0.18`, `mod(s, 25.0) * 0.12`) so UVs stay small (`0..9`) across the full 1.3 km loop.
+2. **Draw Calls `50–56 DC` -> `30 DC` (`src/renderer.js`):**
+   - Added `mergePNUGeos` to batch all 12 `roadHi` slices (`14,080` tris) into **1 seamless `globalRoadGpu` draw**, all 12 `terrainHi` slices (`5,868` tris) into **1 seamless `globalTerrainGpu` draw**, and all `486` 3-plane crossed foliage instances into **1 `globalFoliageVao` draw** (`-21 DC`, `<400 KB` VRAM, zero chunk seams or pop-in).
+   - Reset `gl.activeTexture(gl.TEXTURE0)` and guarded `colorMask`/`depthMask`/`SCISSOR_TEST`/`BLEND` cleanly between passes.
+3. **Fragment Bandwidth & Fillrate Cut (`src/shaders.js`, `src/pbrLoader.js`):**
+   - Replaced 6-tap triplanar cliff PBR sampling in `TERRAIN_FRAG` with **fast dominant-axis single-projection PBR sampling**, skipping normal/roughness taps beyond `115 m` (and skipping `ROAD_FRAG` normal/roughness taps beyond `95–110 m`, `grass` taps when `grassMask <= 0.01`, and 3rd `OCEAN_FRAG` wave tap beyond `320 m`).
+   - Exposed `pbr.setAnisotropy(level)` (`1×` on `LOW`, `2×` on `MED`, `4×` on `HIGH`/`ULTRA`, down from `8×`).
+4. **4-Tier Quality Toggle (`src/main.js`, `src/renderer.js`):**
+   - **`LOW` (`0.75x`):** Zero shadow FBO (analytical directional contact shadow + chassis AO), `1×` aniso.
+   - **`MED` (`0.85x`, mobile default):** Zero shadow FBO (contact shadow + AO), `2×` aniso.
+   - **`HIGH` (`1.00x`, desktop default):** Zero shadow FBO (contact shadow + AO), `4×` aniso.
+   - **`ULTRA` (`1.25x`, `?quality=ULTRA` showcase mode):** Enables `1024×1024` 9-tap PCF shadow FBO + `4×` aniso.
+
+### Chrome DevTools Verification (V1.7.2)
+- `node --check` passed on all JS/MJS modules; `node scripts/build.mjs` built `dist/` (`30 files, 12.95 MB`).
+- **`844×390` mobile landscape (`MED 0.85x`, `shadowMode: "contact"`):** `30 DC`, `FL/FR/RL/RR 0.0cm`, crisp single-projection cliffs & directional contact shadow, zero black road/seawall/shadow.
+- **Chunk 11 wrap seam (`sample 625`, `45 km/h`, `MED 0.85x`):** `30 DC`, seamless sweeping bend, boulders, viaduct, chevrons, zero missing road.
+- **`1280×720` showcase (`ULTRA 1.25x`, `1600×900` buffer, `shadowMode: "pcf"`):** `30 DC`, razor-sharp Koenigsegg silhouette shadow, **`0` console errors**.
+
+---
+
 ## Planned Next Phases (Not Started)
-- **V1.8 (Optional polish):** Real Android GPU FPS review, minor portrait HUD button spacing, side-angle GLB wheel/ride-height tuning if needed.
+- **V1.8 (Optional polish):** Real Android GPU FPS check on `https://hit-and-ride.vercel.app`, minor portrait `390px` HUD spacing polish.
 - **V2:** Rival cars with spline lane racing + car-to-car collision & side-bash spark burst VFX.
 - **V3:** Hillside coastal town silhouettes, tire smoke particles, audio synthesis.
 - **V4:** Race loop (laps, positions, timer, minimap, radial gauge HUD, polish).

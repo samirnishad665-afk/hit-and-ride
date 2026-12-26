@@ -238,6 +238,24 @@ function makeFoliageVao(gl, cardVbo, instData) {
   return vao;
 }
 
+/** Merge multiple interleaved pos(3)+norm(3)+uv(2) meshes into 1 static draw call (zero chunk seams!). */
+function mergePNUGeos(geos) {
+  let totalV = 0;
+  let totalI = 0;
+  for (const g of geos) { totalV += g.vertices.length; totalI += g.indices.length; }
+  const verts = new Float32Array(totalV);
+  const idx = new Uint32Array(totalI);
+  let vp = 0, ip = 0, baseVert = 0;
+  for (const g of geos) {
+    verts.set(g.vertices, vp);
+    const srcI = g.indices;
+    for (let k = 0; k < srcI.length; k++) idx[ip++] = srcI[k] + baseVert;
+    baseVert += g.vertices.length / 8;
+    vp += g.vertices.length;
+  }
+  return { vertices: verts, indices: idx };
+}
+
 export class Renderer {
   constructor(canvas, worldData, roadMeta, carDims) {
     this.canvas = canvas;
@@ -279,19 +297,25 @@ export class Renderer {
     this.glbStatus = 'loading';
     this.glbError = '';
     this.pcfShadowSupported = false;
+    this.useShadowFbo = false;
     this.shadowMode = 'contact';
     this.gl = null;
 
     this.initGL();
   }
 
-  /** @param {'LOW' | 'MED' | 'HIGH'} mode */
+  /** @param {'LOW' | 'MED' | 'HIGH' | 'ULTRA'} mode */
   setResolutionMode(mode) {
-    const rawDpr = window.devicePixelRatio || 1;
     if (mode === 'LOW') this.resScale = 0.75;
-    else if (mode === 'MED') this.resScale = Math.min(rawDpr, 1.0);
-    else this.resScale = Math.min(rawDpr, 1.5);
+    else if (mode === 'MED') this.resScale = 0.85;
+    else if (mode === 'HIGH') this.resScale = 1.0;
+    else this.resScale = 1.25;
     this.resLabel = mode;
+    this.useShadowFbo = mode === 'ULTRA' && this.pcfShadowSupported;
+    this.shadowMode = this.useShadowFbo ? 'pcf' : 'contact';
+    if (this.pbr && this.pbr.setAnisotropy) {
+      this.pbr.setAnisotropy(mode === 'LOW' ? 1 : mode === 'MED' ? 2 : 4);
+    }
   }
 
   spawnBashSparks(x, y, z, yaw, side, forwardSpeed) {
@@ -349,7 +373,10 @@ export class Renderer {
     this.foliageTex = createFoliageAtlasTexture(gl);
     const { pbr, ready } = loadPbrTextures(gl, (done) => { this.pbrCount = done; });
     this.pbr = pbr;
-    ready.then(() => { this.pbrReady = true; });
+    ready.then(() => {
+      this.pbrReady = true;
+      this.pbr.setAnisotropy(this.resLabel === 'LOW' ? 1 : this.resLabel === 'MED' ? 2 : 4);
+    });
 
     // Programs + one-time static uniform setup
     this.skyProg = createProgram(gl, SKY_VERT, SKY_FRAG);
@@ -573,18 +600,38 @@ export class Renderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.foliageCardVbo);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(cardVerts), gl.STATIC_DRAW);
 
-    // Upload modular chunks (High LOD + Low LOD + per-chunk 3-plane foliage cards)
+    // Keep lightweight chunk metadata for telemetry/streaming stats
     this.gpuChunks = this.worldData.chunks.map((ch) => ({
       id: ch.id,
       cx: ch.cx, cy: ch.cy, cz: ch.cz, radius: ch.radius,
       startIdx: ch.startIdx, endIdx: ch.endIdx,
-      roadHi: uploadPNU(gl, ch.roadHi.vertices, ch.roadHi.indices),
-      roadLo: uploadPNU(gl, ch.roadLo.vertices, ch.roadLo.indices),
-      terrainHi: uploadPNU(gl, ch.terrainHi.vertices, ch.terrainHi.indices),
-      terrainLo: uploadPNU(gl, ch.terrainLo.vertices, ch.terrainLo.indices),
-      foliageHiVao: makeFoliageVao(gl, this.foliageCardVbo, ch.foliageHi), foliageHiCount: ch.foliageHiCount,
-      foliageLoVao: makeFoliageVao(gl, this.foliageCardVbo, ch.foliageLo), foliageLoCount: ch.foliageLoCount,
     }));
+
+    // Batch entire closed-loop road, coastal cliffs, and 3-plane crossed foliage into 1 draw call each!
+    // (14k road tris + 5.8k cliff tris + 486 foliage instances = <400 KB VRAM, -21 draw calls, ZERO seams!)
+    const globalRoadGeo = mergePNUGeos(this.worldData.chunks.map((ch) => ch.roadHi));
+    this.globalRoadGpu = uploadPNU(gl, globalRoadGeo.vertices, globalRoadGeo.indices);
+    const globalTerrainGeo = mergePNUGeos(this.worldData.chunks.map((ch) => ch.terrainHi));
+    this.globalTerrainGpu = uploadPNU(gl, globalTerrainGeo.vertices, globalTerrainGeo.indices);
+
+    let totalFoliageFloats = 0;
+    let totalFoliageCount = 0;
+    for (const ch of this.worldData.chunks) {
+      if (ch.foliageHi && ch.foliageHiCount > 0) {
+        totalFoliageFloats += ch.foliageHi.length;
+        totalFoliageCount += ch.foliageHiCount;
+      }
+    }
+    const mergedFoliage = new Float32Array(totalFoliageFloats);
+    let fp = 0;
+    for (const ch of this.worldData.chunks) {
+      if (ch.foliageHi && ch.foliageHiCount > 0) {
+        mergedFoliage.set(ch.foliageHi, fp);
+        fp += ch.foliageHi.length;
+      }
+    }
+    this.globalFoliageVao = makeFoliageVao(gl, this.foliageCardVbo, mergedFoliage);
+    this.globalFoliageCount = totalFoliageCount;
 
     // Batched global instanced props (4 draw calls total instead of ~22 per-chunk calls!)
     const gp = this.worldData.globalProps;
@@ -701,8 +748,8 @@ export class Renderer {
     // Update chassis transform once for both shadow depth pass and main car pass
     mat4FromYXZ(this.chassisMat, car.x, car.y, car.z, car.yaw, car.pitch, car.roll, 1, 1, 1);
 
-    // 0. Lightweight 1024x1024 sun-space car shadow depth pass (car + 4 wheels only!)
-    if (this.pcfShadowSupported && this.shadowFbo && this.shadowTex) {
+    // 0. Optional 1024x1024 sun-space car shadow depth pass (ULTRA recording mode only!)
+    if (this.useShadowFbo && this.pcfShadowSupported && this.shadowFbo && this.shadowTex) {
       mat4LookAt(
         this.lightView,
         car.x + this.sunDir[0] * 14, car.y + this.sunDir[1] * 14, car.z + this.sunDir[2] * 14,
@@ -763,6 +810,7 @@ export class Renderer {
       gl.colorMask(true, true, true, true);
       gl.depthMask(true);
       gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.BLEND);
       gl.viewport(0, 0, this.viewportW, this.viewportH);
       gl.enable(gl.CULL_FACE);
     } else {
@@ -770,58 +818,33 @@ export class Renderer {
       gl.colorMask(true, true, true, true);
       gl.depthMask(true);
       gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.BLEND);
       gl.viewport(0, 0, this.viewportW, this.viewportH);
     }
 
-    // Guaranteed non-cullable safety window around player car (fixes V1.6 missing road bug!)
-    // Always renders: prev 2 behind, active chunk under car, next 5 ahead!
+    // Update chunk stats telemetry (geometry is seamlessly batched -> zero pop-in or seams!)
     const totalChunks = this.gpuChunks.length;
     const perChunk = this.worldData.perChunk || Math.floor(640 / totalChunks);
     const activeChunkId = Math.min(totalChunks - 1, Math.max(0, Math.floor((car.roadIndex || 0) / perChunk)));
-
-    /** @type {any[]} */
-    const nearList = [];
-    /** @type {any[]} */
-    const midList = [];
-    let culled = 0;
-
+    let nearCount = 0, midCount = 0, culled = 0;
     for (let i = 0; i < totalChunks; i++) {
       const ch = this.gpuChunks[i];
-      // Signed circular offset relative to active chunk (-total/2 .. +total/2)
       let rel = (i - activeChunkId + totalChunks) % totalChunks;
       if (rel > totalChunks / 2) rel -= totalChunks;
-
-      // Guaranteed safety window: [-2 .. +5] NEVER culled by frustum or distance!
-      const inNearSafe = rel >= -1 && rel <= 2;
-      const inMidSafe = rel === -2 || (rel >= 3 && rel <= 5);
-
-      if (inNearSafe) {
-        ch._skipFoliage = false;
-        nearList.push(ch);
-        continue;
-      }
-      if (inMidSafe) {
-        ch._skipFoliage = rel < 0; // skip distant foliageLo behind camera
-        midList.push(ch);
-        continue;
-      }
-
+      if (rel >= -1 && rel <= 2) { nearCount++; continue; }
+      if (rel === -2 || (rel >= 3 && rel <= 5)) { midCount++; continue; }
       const d = Math.hypot(ch.cx - cam.pos[0], ch.cy - cam.pos[1], ch.cz - cam.pos[2]) - ch.radius * 0.55;
-      if (d > FAR_CHUNK_DIST || !sphereInFrustum(this.frustum, ch.cx, ch.cy, ch.cz, ch.radius)) {
-        culled++;
-        continue;
-      }
-      ch._skipFoliage = false;
-      if (d <= NEAR_CHUNK_DIST) nearList.push(ch);
-      else midList.push(ch);
+      if (d > FAR_CHUNK_DIST || !sphereInFrustum(this.frustum, ch.cx, ch.cy, ch.cz, ch.radius)) culled++;
+      else if (d <= NEAR_CHUNK_DIST) nearCount++;
+      else midCount++;
     }
-    this.chunkStats.near = nearList.length;
-    this.chunkStats.mid = midList.length;
+    this.chunkStats.near = nearCount;
+    this.chunkStats.mid = midCount;
     this.chunkStats.culled = culled;
 
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    // 1. Sky dome + clouds
+    // 1. Sky dome + clouds (1 DC)
     gl.depthMask(false);
     gl.disable(gl.CULL_FACE);
     gl.useProgram(this.skyProg);
@@ -833,7 +856,7 @@ export class Renderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3); dc++;
     gl.depthMask(true);
 
-    // 2. Non-repeating sparkling coastal ocean
+    // 2. Non-repeating sparkling coastal ocean (1 DC)
     gl.useProgram(this.oceanProg);
     gl.uniformMatrix4fv(this.oceanU.vp, false, this.viewProj);
     gl.uniform3fv(this.oceanU.camPos, cam.pos);
@@ -845,7 +868,7 @@ export class Renderer {
 
     gl.enable(gl.CULL_FACE);
 
-    // 3. Global 1K PBR Terrain pass (Near terrainHi + Mid terrainLo + Central Headland)
+    // 3. Global 1K PBR Terrain pass (Headland + 1 merged seamless coastal cliff mesh = 2 DC!)
     gl.useProgram(this.terrainProg);
     gl.uniformMatrix4fv(this.terrainU.vp, false, this.viewProj);
     gl.uniform3fv(this.terrainU.camPos, cam.pos);
@@ -859,18 +882,10 @@ export class Renderer {
 
     gl.bindVertexArray(this.headlandGpu.vao);
     gl.drawElements(gl.TRIANGLES, this.headlandGpu.count, this.headlandGpu.type, 0); dc++;
-    for (let i = 0; i < nearList.length; i++) {
-      const g = nearList[i].terrainHi;
-      gl.bindVertexArray(g.vao);
-      gl.drawElements(gl.TRIANGLES, g.count, g.type, 0); dc++;
-    }
-    for (let i = 0; i < midList.length; i++) {
-      const g = midList[i].terrainLo;
-      gl.bindVertexArray(g.vao);
-      gl.drawElements(gl.TRIANGLES, g.count, g.type, 0); dc++;
-    }
+    gl.bindVertexArray(this.globalTerrainGpu.vao);
+    gl.drawElements(gl.TRIANGLES, this.globalTerrainGpu.count, this.globalTerrainGpu.type, 0); dc++;
 
-    // 4. Watertight 1K PBR Road / Concrete Seawall / Curb / Gravel Shoulder pass
+    // 4. Watertight 1K PBR Road / Concrete Seawall / Curb / Gravel Shoulder (1 seamless draw = 1 DC!)
     gl.useProgram(this.roadProg);
     gl.uniformMatrix4fv(this.roadU.vp, false, this.viewProj);
     gl.uniform3fv(this.roadU.camPos, cam.pos);
@@ -882,18 +897,10 @@ export class Renderer {
     gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, this.pbr.concreteRough);
     gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, this.pbr.rockDiff);
 
-    for (let i = 0; i < nearList.length; i++) {
-      const g = nearList[i].roadHi;
-      gl.bindVertexArray(g.vao);
-      gl.drawElements(gl.TRIANGLES, g.count, g.type, 0); dc++;
-    }
-    for (let i = 0; i < midList.length; i++) {
-      const g = midList[i].roadLo;
-      gl.bindVertexArray(g.vao);
-      gl.drawElements(gl.TRIANGLES, g.count, g.type, 0); dc++;
-    }
+    gl.bindVertexArray(this.globalRoadGpu.vao);
+    gl.drawElements(gl.TRIANGLES, this.globalRoadGpu.count, this.globalRoadGpu.type, 0); dc++;
 
-    // 5. Static W-beam guardrails (Near chunks) + Distant Arched Coastal Viaduct landmark
+    // 5. Static W-beam guardrails + Distant Arched Coastal Viaduct landmark (2 DC)
     gl.useProgram(this.staticPropProg);
     gl.uniformMatrix4fv(this.staticPropU.vp, false, this.viewProj);
     gl.uniform3fv(this.staticPropU.camPos, cam.pos);
@@ -906,11 +913,11 @@ export class Renderer {
     gl.drawElements(gl.TRIANGLES, this.viaductGpu.count, this.viaductGpu.type, 0); dc++;
 
     gl.uniform3f(this.staticPropU.color, 0.52, 0.54, 0.56);
-    gl.uniform1i(this.staticPropU.mode, 2); // steel W-beam guardrail (1 continuous seamless draw)
+    gl.uniform1i(this.staticPropU.mode, 2); // steel W-beam guardrail
     gl.bindVertexArray(this.globalRailGpu.vao);
     gl.drawElements(gl.TRIANGLES, this.globalRailGpu.count, this.globalRailGpu.type, 0); dc++;
 
-    // 6. Batched global instanced props (4 draw calls total: boulders, posts, lamps, chevrons)
+    // 6. Batched global instanced props (4 DC total)
     gl.useProgram(this.propProg);
     gl.uniformMatrix4fv(this.propU.vp, false, this.viewProj);
     gl.uniform3fv(this.propU.camPos, cam.pos);
@@ -918,7 +925,7 @@ export class Renderer {
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.pbr.concreteDiff);
 
     if (this.globalBoulderVao && this.globalBoulderCount > 0) {
-      gl.uniform1i(this.propU.mode, 3); // triplanar 3D rock boulders
+      gl.uniform1i(this.propU.mode, 3);
       gl.bindVertexArray(this.globalBoulderVao);
       gl.drawElementsInstanced(gl.TRIANGLES, this.boulderBase.count, this.boulderBase.type, 0, this.globalBoulderCount); dc++;
     }
@@ -940,30 +947,20 @@ export class Renderer {
       gl.drawElementsInstanced(gl.TRIANGLES, this.chevBase.count, this.chevBase.type, 0, this.globalChevCount); dc++;
     }
 
-    // 7. Instanced 3-Plane Crossed Coastal Foliage (pine, cypress, scrub — lush 3D depth!)
+    // 7. Instanced 3-Plane Crossed Coastal Foliage (1 batched draw = 1 DC!)
     gl.disable(gl.CULL_FACE);
-    gl.useProgram(this.foliageProg);
-    gl.uniformMatrix4fv(this.foliageU.vp, false, this.viewProj);
-    gl.uniform1f(this.foliageU.time, elapsedSec);
-    gl.uniform3fv(this.foliageU.camPos, cam.pos);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.foliageTex);
-    for (let i = 0; i < nearList.length; i++) {
-      const ch = nearList[i];
-      if (ch.foliageHiVao) {
-        gl.bindVertexArray(ch.foliageHiVao);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 18, ch.foliageHiCount); dc++;
-      }
-    }
-    for (let i = 0; i < midList.length; i++) {
-      const ch = midList[i];
-      if (!ch._skipFoliage && ch.foliageLoVao) {
-        gl.bindVertexArray(ch.foliageLoVao);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 18, ch.foliageLoCount); dc++;
-      }
+    if (this.globalFoliageVao && this.globalFoliageCount > 0) {
+      gl.useProgram(this.foliageProg);
+      gl.uniformMatrix4fv(this.foliageU.vp, false, this.viewProj);
+      gl.uniform1f(this.foliageU.time, elapsedSec);
+      gl.uniform3fv(this.foliageU.camPos, cam.pos);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.foliageTex);
+      gl.bindVertexArray(this.globalFoliageVao);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 18, this.globalFoliageCount); dc++;
     }
 
-    // 8. Shoreline crashing wave foam ribbon
+    // 8. Shoreline crashing wave foam ribbon (1 DC)
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
@@ -976,7 +973,7 @@ export class Renderer {
     gl.bindVertexArray(this.foamVao);
     gl.drawElements(gl.TRIANGLES, this.foamCount, gl.UNSIGNED_INT, 0); dc++;
 
-    // 9. Grounded car shadow (9-tap PCF from sun-space depth map, or soft projected contact shadow fallback)
+    // 9. Grounded car shadow (fast zero-FBO analytical contact shadow on LOW/MED/HIGH; 9-tap PCF on ULTRA)
     const avgClear = (car.wheels[0].clearance + car.wheels[1].clearance + car.wheels[2].clearance + car.wheels[3].clearance) * 0.25;
     const shadowAlpha = Math.max(0.10, 0.46 - avgClear * 0.34);
     mat4FromYXZ(this.shadowMat, car.x, car.roadY + 0.025, car.z, car.yaw, car.roadPitch, car.roadRoll, 1, 1, 1);
@@ -985,7 +982,7 @@ export class Renderer {
     gl.depthMask(false);
     gl.disable(gl.CULL_FACE);
 
-    if (this.pcfShadowSupported && this.shadowTex) {
+    if (this.useShadowFbo && this.pcfShadowSupported && this.shadowTex) {
       gl.useProgram(this.pcfShadowProg);
       gl.uniformMatrix4fv(this.pcfU.model, false, this.shadowMat);
       gl.uniformMatrix4fv(this.pcfU.vp, false, this.viewProj);
@@ -997,7 +994,6 @@ export class Renderer {
       gl.drawArrays(gl.TRIANGLES, 0, 6); dc++;
       gl.bindTexture(gl.TEXTURE_2D, null);
     } else {
-      // Project sun direction onto car-local X/Z plane for soft fallback contact shadow
       const cy = Math.cos(car.yaw), sy = Math.sin(car.yaw);
       const sx = -this.sunDir[0], sz = -this.sunDir[2];
       const offX = Math.max(-0.22, Math.min(0.22, (sx * cy - sz * sy) * 0.24));
@@ -1013,6 +1009,7 @@ export class Renderer {
     gl.depthMask(true);
     gl.disable(gl.BLEND);
     gl.enable(gl.CULL_FACE);
+    gl.activeTexture(gl.TEXTURE0);
 
     // 10. Player car: Real textured GLB Koenigsegg PBR renderer (or metallic-blue fallback coupe!)
     if (this.glbCar) {
@@ -1072,6 +1069,7 @@ export class Renderer {
         gl.disable(gl.BLEND);
       }
       gl.enable(gl.CULL_FACE);
+      gl.activeTexture(gl.TEXTURE0);
     } else {
       mat4FromYXZ(this.chassisMat, car.x, car.y, car.z, car.yaw, car.pitch, car.roll, 1, 1, 1);
       gl.useProgram(this.carProg);

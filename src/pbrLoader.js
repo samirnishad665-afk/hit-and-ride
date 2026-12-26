@@ -89,6 +89,7 @@ export function loadPbrTextures(gl, onProgress) {
   const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic');
   const maxAniso = anisoExt ? gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) : 1;
 
+  const anisoCap = Math.min(4, maxAniso);
   const pbr = {
     asphaltDiff: makePlaceholder(gl, [96, 98, 102, 255], true, false),
     asphaltNor: makePlaceholder(gl, [128, 128, 255, 255], false, false),
@@ -107,7 +108,22 @@ export function loadPbrTextures(gl, onProgress) {
     concreteRough: makePlaceholder(gl, [205], false, true),
     loaded: false,
     loadedCount: 0,
-    anisotropy: Math.min(8, maxAniso),
+    anisotropy: anisoCap,
+    setAnisotropy: (/** @type {number} */ level) => {
+      if (!anisoExt) return;
+      const clamped = Math.max(1, Math.min(maxAniso, level));
+      pbr.anisotropy = clamped;
+      for (const tex of [
+        pbr.asphaltDiff, pbr.asphaltNor, pbr.asphaltRough,
+        pbr.rockDiff, pbr.rockNor, pbr.rockRough,
+        pbr.grassDiff, pbr.grassNor, pbr.grassRough,
+        pbr.concreteDiff, pbr.concreteNor, pbr.concreteRough,
+      ]) {
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, clamped);
+      }
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    },
   };
 
   /** @type {Array<[WebGLTexture, string, boolean, boolean]>} */
@@ -130,7 +146,7 @@ export function loadPbrTextures(gl, onProgress) {
   ];
 
   const promises = jobs.map(([tex, url, srgb, single]) =>
-    streamImageIntoTex(gl, tex, url, srgb, single, anisoExt, maxAniso).then((ok) => {
+    streamImageIntoTex(gl, tex, url, srgb, single, anisoExt, pbr.anisotropy).then((ok) => {
       if (ok) pbr.loadedCount++;
       if (onProgress) onProgress(pbr.loadedCount, jobs.length);
     })
@@ -138,6 +154,7 @@ export function loadPbrTextures(gl, onProgress) {
 
   const ready = Promise.all(promises).then(() => {
     pbr.loaded = true;
+    pbr.setAnisotropy(pbr.anisotropy);
     return pbr;
   });
 
