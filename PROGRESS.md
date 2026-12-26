@@ -259,12 +259,19 @@ Compared live captures (`1280×720` start straight, `sample 15`, `sample 45`, `s
   - Explicitly guarded `colorMask`, `depthMask`, `clearDepth(1.0)`, `SCISSOR_TEST`, `BLEND` (`SRC_ALPHA, ONE_MINUS_SRC_ALPHA`), `viewport`, and texture unbind before/after Pass 0 and Pass 9 so zero state leaks between passes.
   - Smoothed separable border fade to `0.0` at all 4 quad borders and strictly capped shadow alpha at `≤ 0.48` (`PCF`) / `≤ 0.46` (`contact`).
   - Verified cleanly in Chrome DevTools across **`844×390` landscape (`pcf`)**, **`390×844` portrait (`pcf`)**, and **`844×390` (`?shadow=contact` fallback)** — zero black box, zero WebGL/GLSL/JS errors (`42 DC · C 4/4/4 · PBR 12/12 · 0.0cm`).
-  - Minor portrait note: at narrow `390px` portrait width, `Res: MED` overlaps the top-right corner of the debug HUD card (landscape `844×390` is clean).
+  - Minor portrait note: at narrow `390px` portrait width, `Res: MED` overlaps the top-right corner of the debug card (landscape `844×390` is clean).
+- **Full Koenigsegg GLB & Live Vercel Deploy (`2026-12-26T11:34Z`):**
+  - Pulled `d97aee1` from `https://github.com/samirnishad665-afk/hit-and-ride` containing full intact `assets/models/Koenigsegg_textured.glb` (`3,107,172` bytes, `glTF` v2 header exact match).
+  - Rebuilt `dist/` (`30 files, 12.95 MB`).
+  - Verified live in Chrome DevTools (`1280×720` rear chase, braking/reverse, steering `-26.8°`, and `844×390` mobile landscape):
+    - `glbStatus: "ready"`, `glbError: ""`, `pbrReady: true`, `pbrCount: 12`, `pcfShadowSupported: true`, `shadowMode: "pcf"`, `ZERO` WebGL/GLSL/JS/404 errors.
+    - Metallic blue clearcoat paint, carbon fibre rear wing/vents/diffuser, tinted canopy, dual mirrors, glowing LED dot-matrix taillights (brighter under braking/reverse), crisp `1024×1024` 9-tap PCF silhouette shadow (zero black box), steering front wheels inside arch (`STEER L 26.8°`), `wheelClearance: [0, 0, 0, 0]`, `50–56 DC` (`C 4/4/4`–`C 5/5/2`).
+  - Deployed to Vercel production (`dpl_HWVgjqPRbY3jWWXagNJz98C99GKj`, `223ms` build): **https://hit-and-ride.vercel.app** — publicly accessible (`HTTP/2 200`), serving `Koenigsegg_textured.glb` with `content-type: model/gltf-binary`, `content-length: 3107172`, `cache-control: public, max-age=31536000, immutable`.
 
 ---
 
 ## Planned Next Phases (Not Started)
-- **V1.7.1:** Drop full 3.1 MB `Koenigsegg_textured.glb` into `assets/models/` once re-uploaded, verify true GLB wheel steering/spin/ground contact/brake lights, and redeploy Vercel.
+- **V1.8 (Optional polish):** Real Android GPU FPS review, minor portrait HUD button spacing, side-angle GLB wheel/ride-height tuning if needed.
 - **V2:** Rival cars with spline lane racing + car-to-car collision & side-bash spark burst VFX.
 - **V3:** Hillside coastal town silhouettes, tire smoke particles, audio synthesis.
 - **V4:** Race loop (laps, positions, timer, minimap, radial gauge HUD, polish).
